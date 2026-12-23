@@ -20,5 +20,49 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gdal-bin python3-gdal
 
-      - name: Verify mapping environment
+      - name: Create output directories
         run: |
+          mkdir -p output
+          mkdir -p tiles
+
+      - name: Test Ontario Crown Land data
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.parse
+          import urllib.request
+
+          base = (
+              "https://ws.lioservices.lrc.gov.on.ca/"
+              "arcgis2/rest/services/LIO_OPEN_DATA/"
+              "LIO_Open08/MapServer/34/query"
+          )
+
+          params = {
+              "where": "1=1",
+              "returnCountOnly": "true",
+              "f": "json"
+          }
+
+          url = base + "?" + urllib.parse.urlencode(params)
+
+          with urllib.request.urlopen(url, timeout=120) as response:
+              data = json.load(response)
+
+          if "count" not in data:
+              raise RuntimeError(
+                  "Crown Land query failed: " + str(data)
+              )
+
+          print("Ontario Crown Land service connected.")
+          print("Polygon records:", data["count"])
+
+          with open("output/source-check.json", "w") as f:
+              json.dump(data, f, indent=2)
+          PY
+
+      - name: Upload source verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: ontario-crown-land-source-check
+          path: output/
