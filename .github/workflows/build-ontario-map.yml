@@ -2,67 +2,340 @@ name: Build Ontario Crown Land Map
 
 on:
   workflow_dispatch:
+    inputs:
+      region:
+        description: "Area to generate"
+        required: true
+        type: choice
+        default: gogama-test
+        options:
+          - gogama-test
+          - southwest
+          - southeast
+          - northeast
+          - northwest
+          - far-north
+      min_zoom:
+        description: "Minimum zoom"
+        required: true
+        default: "6"
+      max_zoom:
+        description: "Maximum zoom"
+        required: true
+        default: "8"
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: ontario-map-publishing
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 300
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
-      - name: Install mapping tools
+      - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gdal-bin python3-gdal
+          python3 -m pip install --user \
+            requests pillow shapely mercantile
 
-      - name: Create output directories
+      - name: Create tile generator
         run: |
-          mkdir -p output
-          mkdir -p tiles
+          cat > generate_tiles.py <<'PY'
+          import io
+          import os
+          import time
+          import requests
+          import mercantile
 
-      - name: Test Ontario Crown Land data
-        run: |
-          python3 - <<'PY'
-          import json
-          import urllib.parse
-          import urllib.request
+          from PIL import Image, ImageDraw
+          from shapely.geometry import shape, box
+          from shapely.ops import transform
 
-          base = (
+          SOURCE = (
               "https://ws.lioservices.lrc.gov.on.ca/"
               "arcgis2/rest/services/LIO_OPEN_DATA/"
               "LIO_Open08/MapServer/34/query"
           )
 
-          params = {
-              "where": "1=1",
-              "returnCountOnly": "true",
-              "f": "json"
+          REGIONS = {
+              "gogama-test": (-82.2, 47.3, -81.2, 48.1),
+              "southwest": (-84.5, 41.6, -79.0, 46.5),
+              "southeast": (-80.0, 43.0, -74.3, 47.5),
+              "northeast": (-84.5, 46.0, -78.0, 52.0),
+              "northwest": (-95.2, 46.0, -84.0, 52.0),
+              "far-north": (-95.2, 51.0, -78.0, 56.9)
           }
 
-          url = base + "?" + urllib.parse.urlencode(params)
+          REGION = os.environ["MAP_REGION"]
+          MIN_ZOOM = int(os.environ["MIN_ZOOM"])
+          MAX_ZOOM = int(os.environ["MAX_ZOOM"])
 
-          with urllib.request.urlopen(url, timeout=120) as response:
-              data = json.load(response)
+          if REGION not in REGIONS:
+              raise ValueError("Unknown region")
 
-          if "count" not in data:
-              raise RuntimeError(
-                  "Crown Land query failed: " + str(data)
+          if not (0 <= MIN_ZOOM <= MAX_ZOOM <= 14):
+              raise ValueError("Invalid zoom range")
+
+          session = requests.Session()
+
+          def query(params):
+              for attempt in range(5):
+                  try:
+                      response = session.post(
+                          SOURCE,
+                          data=params,
+                          timeout=180
+                      )
+                      response.raise_for_status()
+                      result = response.json()
+
+                      if "error" in result:
+                          raise RuntimeError(str(result["error"]))
+
+                      return result
+
+                  except Exception:
+                      if attempt == 4:
+                          raise
+                      time.sleep(5 * (attempt + 1))
+
+          def fetch_polygons(bounds):
+              envelope = ",".join(map(str, bounds))
+
+              common = {
+                  "where": "1=1",
+                  "geometry": envelope,
+                  "geometryType": "esriGeometryEnvelope",
+                  "inSR": "4326",
+                  "spatialRel": "esriSpatialRelIntersects",
+              }
+
+              ids_result = query({
+                  **common,
+                  "returnIdsOnly": "true",
+                  "f": "json"
+              })
+
+              ids = ids_result.get("objectIds") or []
+              polygons = []
+
+              for start in range(0, len(ids), 100):
+                  batch = ids[start:start + 100]
+
+                  result = query({
+                      "objectIds": ",".join(map(str, batch)),
+                      "outFields": "OBJECTID",
+                      "returnGeometry": "true",
+                      "outSR": "4326",
+                      "f": "geojson"
+                  })
+
+                  features = result.get("features", [])
+
+                  if len(features) != len(batch):
+                      raise RuntimeError(
+                          "Incomplete polygon batch"
+                      )
+
+                  for feature in features:
+                      if feature.get("geometry"):
+                          polygons.append(
+                              shape(feature["geometry"])
+                          )
+
+              return polygons
+
+          def render_tile(tile):
+              bounds = mercantile.bounds(tile)
+
+              bbox = (
+                  bounds.west,
+                  bounds.south,
+                  bounds.east,
+                  bounds.north
               )
 
-          print("Ontario Crown Land service connected.")
-          print("Polygon records:", data["count"])
+              polygons = fetch_polygons(bbox)
 
-          with open("output/source-check.json", "w") as f:
-              json.dump(data, f, indent=2)
+              if not polygons:
+                  return None
+
+              tile_box = box(*bbox)
+
+              image = Image.new(
+                  "RGBA", (256, 256), (0, 0, 0, 0)
+              )
+
+              west, south, east, north = bbox
+
+              def project(x, y, z=None):
+                  px = (x - west) / (east - west) * 256
+
+                  # Web Mercator pixel coordinates
+                  import math
+
+                  def merc_y(lat):
+                      lat = max(
+                          -85.05112878,
+                          min(85.05112878, lat)
+                      )
+                      rad = math.radians(lat)
+                      return math.log(
+                          math.tan(math.pi / 4 + rad / 2)
+                      )
+
+                  top = merc_y(north)
+                  bottom = merc_y(south)
+
+                  py = (
+                      (top - merc_y(y))
+                      / (top - bottom) * 256
+                  )
+
+                  return px, py
+
+              drawn = False
+
+              for polygon in polygons:
+                  clipped = polygon.intersection(tile_box)
+
+                  if clipped.is_empty:
+                      continue
+
+                  mask = Image.new("L", (256, 256), 0)
+                  draw = ImageDraw.Draw(mask)
+
+                  geometries = (
+                      list(clipped.geoms)
+                      if hasattr(clipped, "geoms")
+                      else [clipped]
+                  )
+
+                  for geom in geometries:
+                      if geom.geom_type != "Polygon":
+                          continue
+
+                      exterior = [
+                          project(x, y)
+                          for x, y in geom.exterior.coords
+                      ]
+
+                      draw.polygon(exterior, fill=128)
+
+                      for interior in geom.interiors:
+                          hole = [
+                              project(x, y)
+                              for x, y in interior.coords
+                          ]
+                          draw.polygon(hole, fill=0)
+
+                  purple = Image.new(
+                      "RGBA", (256, 256), (128, 0, 255, 0)
+                  )
+                  purple.putalpha(mask)
+                  image.alpha_composite(purple)
+                  drawn = True
+
+              return image if drawn else None
+
+          region_bounds = REGIONS[REGION]
+
+          tiles = set()
+
+          for zoom in range(MIN_ZOOM, MAX_ZOOM + 1):
+              tiles.update(
+                  mercantile.tiles(
+                      *region_bounds,
+                      zooms=[zoom]
+                  )
+              )
+
+          print(
+              f"Region: {REGION}, "
+              f"candidate tiles: {len(tiles)}",
+              flush=True
+          )
+
+          if len(tiles) > 2500:
+              raise RuntimeError(
+                  "Too many candidate tiles. "
+                  "Reduce zoom range or split region."
+              )
+
+          os.makedirs("tiles", exist_ok=True)
+
+          created = 0
+
+          for index, tile in enumerate(
+              sorted(tiles, key=lambda t: (t.z, t.x, t.y)),
+              1
+          ):
+              path = (
+                  f"tiles/{tile.z}/{tile.x}/{tile.y}.png"
+              )
+
+              # Keep previously generated tiles
+              if os.path.exists(path):
+                  continue
+
+              image = render_tile(tile)
+
+              if image is None:
+                  continue
+
+              os.makedirs(
+                  os.path.dirname(path),
+                  exist_ok=True
+              )
+
+              image.save(path, optimize=True)
+              created += 1
+
+              if index % 25 == 0:
+                  print(
+                      f"Processed {index}/{len(tiles)}; "
+                      f"created {created}",
+                      flush=True
+                  )
+
+          print(
+              f"Finished. New tiles: {created}",
+              flush=True
+          )
           PY
 
-      - name: Upload source verification
-        uses: actions/upload-artifact@v4
-        with:
-          name: ontario-crown-land-source-check
-          path: output/
+      - name: Generate Crown Land tiles
+        env:
+          MAP_REGION: ${{ inputs.region }}
+          MIN_ZOOM: ${{ inputs.min_zoom }}
+          MAX_ZOOM: ${{ inputs.max_zoom }}
+        run: |
+          python3 generate_tiles.py
+
+      - name: Prepare GitHub Pages
+        run: |
+          touch .nojekyll
+
+      - name: Commit generated tiles
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add tiles/ .nojekyll
+
+          if git diff --cached --quiet; then
+            echo "No new tiles to commit."
+          else
+            git commit -m "Generate Ontario Crown Land tiles"
+            git push origin HEAD:main
+          fi
