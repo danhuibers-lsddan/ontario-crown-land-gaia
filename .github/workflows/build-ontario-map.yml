@@ -22,7 +22,13 @@ on:
       max_zoom:
         description: "Maximum zoom"
         required: true
-        default: "8"
+        default: "12"
+
+      batch:
+        description: "Batch number (0, 1, 2, etc.)"
+        required: true
+        default: "0"
+        type: string
 
 permissions:
   contents: write
@@ -265,20 +271,35 @@ jobs:
               flush=True
           )
 
-          if len(tiles) > 2500:
-              raise RuntimeError(
-                  "Too many candidate tiles. "
-                  "Reduce zoom range or split region."
-              )
+          batch_size = 1000
+          batch_number = int(os.environ["BATCH_NUMBER"])
 
+          if batch_number < 0:
+              raise ValueError("Batch number cannot be negative")
+
+          all_tiles = sorted(
+              tiles,
+              key=lambda t: (t.z, t.x, t.y)
+          )
+
+          total_batches = (
+              len(all_tiles) + batch_size - 1
+          ) // batch_size
+
+          start = batch_number * batch_size
+          end = start + batch_size
+
+          if start >= len(all_tiles):
+              raise ValueError(
+                  f"Batch {batch_number} does not exist. "
+                  f"Valid batches: 0 to {total_batches - 1}"
+              )
+          tiles = all_tiles[start:end]
           os.makedirs("tiles", exist_ok=True)
 
           created = 0
 
-          for index, tile in enumerate(
-              sorted(tiles, key=lambda t: (t.z, t.x, t.y)),
-              1
-          ):
+          for index, tile in enumerate(tiles, 1):
               path = (
                   f"tiles/{tile.z}/{tile.x}/{tile.y}.png"
               )
@@ -318,6 +339,7 @@ jobs:
           MAP_REGION: ${{ inputs.region }}
           MIN_ZOOM: ${{ inputs.min_zoom }}
           MAX_ZOOM: ${{ inputs.max_zoom }}
+          BATCH_NUMBER: ${{ inputs.batch }}       
         run: |
           python3 generate_tiles.py
 
