@@ -15,6 +15,7 @@ on:
           - southeast
           - northeast
           - northwest
+          - northern-riding          
           - far-north
       min_zoom:
         description: "Minimum zoom"
@@ -81,6 +82,7 @@ jobs:
               "southeast": (-80.0, 43.0, -74.3, 47.5),
               "northeast": (-84.5, 46.0, -78.0, 52.0),
               "northwest": (-95.2, 46.0, -84.0, 52.0),
+              "northern-riding": (-83.5, 46.4, -78.5, 49.2),
               "far-north": (-95.2, 51.0, -78.0, 56.9)
           }
 
@@ -386,21 +388,21 @@ jobs:
             git commit -m "Generate Ontario Crown Land tiles"
             git push origin HEAD:main
           fi
-      - name: Start next Northern Ontario batch
-        if: >-
-          ${{
-            inputs.region == 'north-barrie' &&
-            steps.generate.outputs.has_next == 'true'
-          }}
+
+      - name: Start next map batch
+        if: ${{ steps.generate.outputs.has_next == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           NEXT_BATCH: ${{ steps.generate.outputs.next_batch }}
+          MAP_REGION: ${{ inputs.region }}
+          MIN_ZOOM: ${{ inputs.min_zoom }}
+          MAX_ZOOM: ${{ inputs.max_zoom }}
         run: |
-          echo "Starting Northern Ontario batch ${NEXT_BATCH}"
+          echo "Starting batch ${NEXT_BATCH} for ${MAP_REGION}"
 
           gh workflow run build-ontario-map.yml \
             --ref main \
-            -f region=north-barrie \
-            -f min_zoom=6 \
-            -f max_zoom=12 \
+            -f region="${MAP_REGION}" \
+            -f min_zoom="${MIN_ZOOM}" \
+            -f max_zoom="${MAX_ZOOM}" \
             -f batch="${NEXT_BATCH}"
