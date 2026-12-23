@@ -9,6 +9,7 @@ on:
         type: choice
         default: gogama-test
         options:
+          - north-barrie        
           - gogama-test
           - southwest
           - southeast
@@ -32,6 +33,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: ontario-map-publishing
@@ -73,6 +75,7 @@ jobs:
           )
 
           REGIONS = {
+              "north-barrie": (-95.2, 44.39, -74.3, 56.9),          
               "gogama-test": (-82.2, 47.3, -81.2, 48.1),
               "southwest": (-84.5, 41.6, -79.0, 46.5),
               "southeast": (-80.0, 43.0, -74.3, 47.5),
@@ -285,7 +288,28 @@ jobs:
           total_batches = (
               len(all_tiles) + batch_size - 1
           ) // batch_size
+          next_batch = batch_number + 1
+          has_next = next_batch < total_batches
 
+          with open(
+              os.environ["GITHUB_OUTPUT"], "a"
+          ) as output:
+              output.write(
+                  f"next_batch={next_batch}\n"
+              )
+              output.write(
+                  f"has_next={str(has_next).lower()}\n"
+              )
+              output.write(
+                  f"total_batches={total_batches}\n"
+              )
+
+          print(
+              f"Batch {batch_number + 1} "
+              f"of {total_batches}",
+              flush=True
+          )
+          
           start = batch_number * batch_size
           end = start + batch_size
 
@@ -335,6 +359,7 @@ jobs:
           PY
 
       - name: Generate Crown Land tiles
+        id: generate        
         env:
           MAP_REGION: ${{ inputs.region }}
           MIN_ZOOM: ${{ inputs.min_zoom }}
@@ -361,3 +386,21 @@ jobs:
             git commit -m "Generate Ontario Crown Land tiles"
             git push origin HEAD:main
           fi
+      - name: Start next Northern Ontario batch
+        if: >-
+          ${{
+            inputs.region == 'north-barrie' &&
+            steps.generate.outputs.has_next == 'true'
+          }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_BATCH: ${{ steps.generate.outputs.next_batch }}
+        run: |
+          echo "Starting Northern Ontario batch ${NEXT_BATCH}"
+
+          gh workflow run build-ontario-map.yml \
+            --ref main \
+            -f region=north-barrie \
+            -f min_zoom=6 \
+            -f max_zoom=12 \
+            -f batch="${NEXT_BATCH}"
